@@ -11,6 +11,26 @@ const CONFIG = {
   CACHE_FOLDER_NAME: "ogp-png-gas"
 };
 
+const normalizeOgpTitle_ = (title) =>
+  truncateToWeightedLength(replaceNewlines(title), 66);
+
+const imageJsonResponse_ = (payload) =>
+  ContentService.createTextOutput(JSON.stringify(payload))
+    .setMimeType(ContentService.MimeType.JSON);
+
+// Rendering is expensive (a Slides copy, an open and an export per
+// call). Keep that lifecycle behind the cache, keyed by the normalized
+// title that will actually appear in the image.
+function readOrRenderPng_(title) {
+  const templateFile = DriveApp.getFileById(CONFIG.TEMPLATE_ID);
+  const cached = readCachedImage_(templateFile, title);
+  if (cached) return cached;
+
+  const blob = generateOgpImage(templateFile, title);
+  writeCachedImage_(templateFile, title, blob);
+  return Utilities.base64Encode(blob.getBytes());
+}
+
 /**
  * Handles GET requests to the Web App.
  * Returns the OGP image as a Base64 encoded string.
@@ -19,34 +39,16 @@ const CONFIG = {
  * @returns {GoogleAppsScript.Content.TextOutput} Base64 encoded PNG or error message
  */
 export function doGet(e) {
-  let title = (e && e.parameter && e.parameter.t) || "No Title";
-
-  // Process the title
-  title = replaceNewlines(title);
-  title = truncateToWeightedLength(title, 66);
+  const title = normalizeOgpTitle_((e && e.parameter && e.parameter.t) || "No Title");
 
   try {
-    const templateFile = DriveApp.getFileById(CONFIG.TEMPLATE_ID);
-    // Rendering is expensive (a Slides copy, an open and an export per
-    // call) and this endpoint is anonymous, so repeat titles — the CI
-    // callers ask for the same handful of app names on every run — are
-    // served from a Drive cache in a subfolder next to the template.
-    const cached = readCachedImage_(templateFile, title);
-    if (cached) {
-      return ContentService.createTextOutput(JSON.stringify({ png: cached }))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-    const blob = generateOgpImage(templateFile, title);
-    writeCachedImage_(templateFile, title, blob);
-    const output = JSON.stringify({ png: Utilities.base64Encode(blob.getBytes()) });
-    return ContentService.createTextOutput(output)
-      .setMimeType(ContentService.MimeType.JSON);
+    return imageJsonResponse_({ png: readOrRenderPng_(title) });
   } catch (error) {
     console.error('Failed to generate OGP image:', error);
-    return ContentService.createTextOutput(JSON.stringify({
+    return imageJsonResponse_({
       error: 'Failed to generate image',
       details: error.toString()
-    })).setMimeType(ContentService.MimeType.JSON);
+    });
   }
 }
 
@@ -78,13 +80,17 @@ function findCacheFile_(folder, title) {
   return files.hasNext() ? files.next() : null;
 }
 
+function templateParentFolder_(templateFile) {
+  const parents = templateFile.getParents();
+  return parents.hasNext() ? parents.next() : null;
+}
+
 // Both cache helpers are best-effort: any Drive hiccup falls back to a
 // fresh render (read) or is simply skipped (write).
 function readCachedImage_(templateFile, title) {
   try {
-    const parents = templateFile.getParents();
-    if (!parents.hasNext()) return null;
-    const parent = parents.next();
+    const parent = templateParentFolder_(templateFile);
+    if (!parent) return null;
     const subfolder = cacheFolder_(parent, false);
     const file = (subfolder && findCacheFile_(subfolder, title)) || findCacheFile_(parent, title);
     if (!file) return null;
@@ -96,9 +102,9 @@ function readCachedImage_(templateFile, title) {
 
 function writeCachedImage_(templateFile, title, blob) {
   try {
-    const parents = templateFile.getParents();
-    if (!parents.hasNext()) return;
-    const folder = cacheFolder_(parents.next(), true);
+    const parent = templateParentFolder_(templateFile);
+    if (!parent) return;
+    const folder = cacheFolder_(parent, true);
     if (!folder) return;
     folder.createFile(blob.setName(titleCacheFileName_(title)));
   } catch (e) {
