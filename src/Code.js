@@ -61,7 +61,7 @@ const titleCacheFileName_ = (title) => {
   const hex = digest
     .map((b) => ('0' + (b & 0xff).toString(16)).slice(-2))
     .join('');
-  return `ogp-cache-${hex}.png`;
+  return `ogp-cache-v2-${hex}.png`;
 };
 
 // The cache folder is the CACHE_FOLDER_NAME subfolder of the folder
@@ -129,15 +129,19 @@ function generateOgpImage(templateFile, title) {
 
     // Replace placeholder with actual title
     slide.replaceAllText(CONFIG.PLACEHOLDER, title);
+    const pageId = slide.getObjectId();
     presentation.saveAndClose();
 
-    // Export the slide as PNG using the thumbnail export URL
-    const url = `https://docs.google.com/presentation/d/${tempId}/export/png`;
+    // The plain export/png endpoint renders at the slide's page size
+    // (960x540), below LinkedIn's 1200x627 minimum. The Slides API
+    // thumbnail at LARGE renders 1600px wide instead.
+    const url = `https://slides.googleapis.com/v1/presentations/${tempId}/pages/${pageId}/thumbnail?thumbnailProperties.mimeType=PNG&thumbnailProperties.thumbnailSize=LARGE`;
     const options = {
       headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() }
     };
     const response = UrlFetchApp.fetch(url, options);
-    return response.getBlob().setName(CONFIG.OUTPUT_FILE_NAME);
+    const contentUrl = JSON.parse(response.getContentText()).contentUrl;
+    return UrlFetchApp.fetch(contentUrl).getBlob().setName(CONFIG.OUTPUT_FILE_NAME);
   } finally {
     // Ensure the temporary file is deleted even if an error occurs
     tempFile.setTrashed(true);

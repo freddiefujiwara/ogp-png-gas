@@ -10,6 +10,7 @@ describe('Code.js', () => {
 
   const mockSlide = {
     replaceAllText: vi.fn(),
+    getObjectId: vi.fn().mockReturnValue('mock-page-id'),
   };
 
   const mockPresentation = {
@@ -24,6 +25,7 @@ describe('Code.js', () => {
 
   const mockResponse = {
     getBlob: vi.fn().mockReturnValue(mockBlob),
+    getContentText: vi.fn().mockReturnValue(JSON.stringify({ contentUrl: 'https://example.com/thumb.png' })),
   };
 
   const mockOutput = {
@@ -83,7 +85,7 @@ describe('Code.js', () => {
       expect(mockSlide.replaceAllText).toHaveBeenCalledWith('{{title}}', 'Test Title');
       expect(mockPresentation.saveAndClose).toHaveBeenCalled();
 
-      const expectedUrl = 'https://docs.google.com/presentation/d/mock-temp-id/export/png';
+      const expectedUrl = 'https://slides.googleapis.com/v1/presentations/mock-temp-id/pages/mock-page-id/thumbnail?thumbnailProperties.mimeType=PNG&thumbnailProperties.thumbnailSize=LARGE';
       expect(UrlFetchApp.fetch).toHaveBeenCalledWith(expectedUrl, {
         headers: { Authorization: 'Bearer mock-token' }
       });
@@ -156,7 +158,7 @@ describe('Code.js', () => {
       Code.doGet({ parameter: { t: 'Test Title' } });
 
       expect(folder.getFoldersByName).toHaveBeenCalledWith('ogp-png-gas');
-      expect(subfolder.getFilesByName).toHaveBeenCalledWith('ogp-cache-010203.png');
+      expect(subfolder.getFilesByName).toHaveBeenCalledWith('ogp-cache-v2-010203.png');
       expect(template.makeCopy).not.toHaveBeenCalled();
       expect(SlidesApp.openById).not.toHaveBeenCalled();
       expect(ContentService.createTextOutput).toHaveBeenCalledWith(
@@ -190,7 +192,7 @@ describe('Code.js', () => {
 
       Code.doGet({ parameter: { t: 'Test Title' } });
 
-      expect(folder.getFilesByName).toHaveBeenCalledWith('ogp-cache-010203.png');
+      expect(folder.getFilesByName).toHaveBeenCalledWith('ogp-cache-v2-010203.png');
       expect(template.makeCopy).not.toHaveBeenCalled();
       expect(ContentService.createTextOutput).toHaveBeenCalledWith(
         JSON.stringify({ png: 'cached-base64' })
