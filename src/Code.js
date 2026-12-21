@@ -18,6 +18,186 @@ const imageJsonResponse_ = (payload) =>
   ContentService.createTextOutput(JSON.stringify(payload))
     .setMimeType(ContentService.MimeType.JSON);
 
+// --- UrlFetch consumption metering ---
+// Counts UrlFetchApp calls per Pacific-Time day (the daily UrlFetch
+// quota resets at midnight Pacific Time) in script properties under
+// urlfetch_count_YYYY-MM-DD, keeping the most recent 14 days. Read
+// back via action=urlfetch_stats. Metering is best-effort: a failure
+// here must never break the main flow, and it uses no UrlFetch itself.
+export const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
+
+export const urlFetchPacificDate_ = (nowMs) => {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(nowMs));
+  const byType = {};
+  parts.forEach((part) => { byType[part.type] = part.value; });
+  return `${byType.year}-${byType.month}-${byType.day}`;
+};
+
+// Counts are buffered in execution memory and written to script
+// properties only on flush: when 50 or more are pending, when the
+// next fetch happens 10+ seconds after the first pending count and
+// 20 or more are pending, when stats are read (any pending count),
+// and at the exit of the main entry points (doGet/doPost and the
+// main triggers) when 20 or more are pending. Below 20 pending at
+// exit (or on the 10-second check) the counts are discarded without
+// touching properties, so a one-fetch execution does no property
+// read/write at all. Metering is therefore best-effort and
+// under-counts small executions; it must never break the main flow.
+// A flush is one getProperty + one setProperty per pending day
+// (normally one day), held under the script lock so concurrent
+// executions cannot overwrite each other's increments.
+let urlFetchPending_ = {};
+let urlFetchPendingTotal_ = 0;
+let urlFetchPendingSinceMs_ = 0;
+let urlFetchPrunedDate_ = '';
+
+const URLFETCH_FLUSH_MIN_PENDING_ = 20;
+
+const discardUrlFetchPending_ = () => {
+  urlFetchPending_ = {};
+  urlFetchPendingTotal_ = 0;
+  urlFetchPendingSinceMs_ = 0;
+};
+
+export const flushUrlFetchCount_ = () => {
+  let lock = null;
+  let lockAcquired = false;
+  try {
+    if (!urlFetchPendingTotal_) return true;
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return false;
+    // Serialize the get+set below under the script lock so concurrent
+    // executions cannot read the same current value and overwrite
+    // each other's increments. If this execution already holds the
+    // script lock, the flush is already serialized and must not
+    // release the outer lock. If the lock cannot be obtained
+    // quickly, discard the pending counts (best-effort under-count)
+    // rather than block the main flow or write unlocked. Where
+    // LockService is unavailable (tests, other environments), flush
+    // without it instead of breaking.
+    try {
+      if (typeof LockService !== 'undefined' && LockService && LockService.getScriptLock) {
+        lock = LockService.getScriptLock();
+      }
+    } catch (err) { lock = null; }
+    if (lock && typeof lock.tryLock === 'function') {
+      let alreadyHeld = false;
+      try {
+        alreadyHeld = typeof lock.hasLock === 'function' && lock.hasLock();
+      } catch (err) { alreadyHeld = false; }
+      if (!alreadyHeld) {
+        let obtained = false;
+        try { obtained = lock.tryLock(1000); } catch (err) { obtained = false; }
+        if (!obtained) {
+          discardUrlFetchPending_();
+          return false;
+        }
+        lockAcquired = true;
+      }
+    }
+    const properties = PropertiesService.getScriptProperties();
+    Object.keys(urlFetchPending_).sort().forEach((date) => {
+      const key = 'urlfetch_count_' + date;
+      const current = parseInt(properties.getProperty(key) || '0', 10);
+      properties.setProperty(key, String((Number.isNaN(current) ? 0 : current) + urlFetchPending_[date]));
+      urlFetchPendingTotal_ -= urlFetchPending_[date];
+      delete urlFetchPending_[date];
+    });
+    if (!urlFetchPendingTotal_) urlFetchPendingSinceMs_ = 0;
+    // Prune keys older than the most recent 14 days (today + 13),
+    // at most once per Pacific day per execution.
+    const today = urlFetchPacificDate_(Date.now());
+    if (urlFetchPrunedDate_ !== today && properties.getProperties && properties.deleteProperty) {
+      urlFetchPrunedDate_ = today;
+      const cutoffMs = Date.parse(`${today}T00:00:00Z`) - 13 * 24 * 60 * 60 * 1000;
+      Object.keys(properties.getProperties() || {}).forEach((k) => {
+        const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+        if (match && Date.parse(`${match[1]}T00:00:00Z`) < cutoffMs) {
+          properties.deleteProperty(k);
+        }
+      });
+    }
+    return !urlFetchPendingTotal_;
+  } catch (err) { /* metering must never break the main flow */ return false; } finally {
+    if (lockAcquired && lock && typeof lock.releaseLock === 'function') {
+      try { lock.releaseLock(); } catch (err) { /* ignore */ }
+    }
+  }
+};
+
+// Entry-point exit flush: only write properties when at least 20
+// counts are pending. Smaller pending counts are discarded, so a
+// one-fetch execution does no property read/write at all; metering
+// is best-effort and under-counts such small executions.
+export const flushUrlFetchCountAtExit_ = () => {
+  if (urlFetchPendingTotal_ < URLFETCH_FLUSH_MIN_PENDING_) {
+    discardUrlFetchPending_();
+    return true;
+  }
+  return flushUrlFetchCount_();
+};
+
+export const meterUrlFetch_ = (count) => {
+  try {
+    const n = Math.floor(Number(count));
+    if (!Number.isFinite(n) || n < 1) return;
+    const nowMs = Date.now();
+    if (urlFetchPendingTotal_ >= URLFETCH_FLUSH_MIN_PENDING_ && urlFetchPendingSinceMs_
+      && nowMs - urlFetchPendingSinceMs_ >= 10000
+      && !flushUrlFetchCount_()) {
+      // Back off after a failed flush instead of retrying the
+      // property write on every following fetch.
+      urlFetchPendingSinceMs_ = nowMs;
+    }
+    if (!urlFetchPendingTotal_) urlFetchPendingSinceMs_ = nowMs;
+    const date = urlFetchPacificDate_(nowMs);
+    urlFetchPending_[date] = (urlFetchPending_[date] || 0) + n;
+    urlFetchPendingTotal_ += n;
+    if (urlFetchPendingTotal_ >= 50) flushUrlFetchCount_();
+  } catch (err) { /* metering must never break the main flow */ }
+};
+
+export const urlFetchStats_ = () => {
+  flushUrlFetchCount_();
+  const counts = {};
+  try {
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return counts;
+    const all = PropertiesService.getScriptProperties().getProperties() || {};
+    Object.keys(all).sort().forEach((k) => {
+      const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+      if (match) {
+        const n = parseInt(all[k], 10);
+        counts[match[1]] = Number.isNaN(n) ? 0 : n;
+      }
+    });
+  } catch (err) { /* return whatever was collected */ }
+  return counts;
+};
+
+// This app has no user authentication of its own, so the stats
+// action is gated by a dedicated script-property token instead and
+// fails closed while the property is unset: only a caller holding
+// URLFETCH_STATS_TOKEN (the owner / their collector) can read counts.
+export const URLFETCH_STATS_TOKEN_PROPERTY_ = 'URLFETCH_STATS_TOKEN';
+
+export const hasValidUrlFetchStatsToken_ = (provided) => {
+  try {
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return false;
+    const expected = PropertiesService.getScriptProperties()
+      .getProperty(URLFETCH_STATS_TOKEN_PROPERTY_);
+    return Boolean(expected) && typeof provided === 'string' && provided === expected;
+  } catch (err) { return false; }
+};
+
+export const fetchMetered_ = (...args) => {
+  meterUrlFetch_(1);
+  return UrlFetchApp.fetch(...args);
+};
+
 // Rendering is expensive (a Slides copy, an open and an export per
 // call). Keep that lifecycle behind the cache, keyed by the normalized
 // title that will actually appear in the image.
@@ -38,7 +218,13 @@ function readOrRenderPng_(title) {
  * @param {Object} e - Event object from GAS Web App
  * @returns {GoogleAppsScript.Content.TextOutput} Base64 encoded PNG or error message
  */
-export function doGet(e) {
+function doGetInner_(e) {
+  if (e && e.parameter && e.parameter.action === 'urlfetch_stats') {
+    if (!hasValidUrlFetchStatsToken_(e.parameter.token)) {
+      return imageJsonResponse_({ ok: false, status: 401, error: 'unauthorized' });
+    }
+    return imageJsonResponse_({ ok: true, counts: urlFetchStats_() });
+  }
   const title = normalizeOgpTitle_((e && e.parameter && e.parameter.t) || "No Title");
 
   try {
@@ -49,6 +235,14 @@ export function doGet(e) {
       error: 'Failed to generate image',
       details: error.toString()
     });
+  }
+}
+
+export function doGet(e) {
+  try {
+    return doGetInner_(e);
+  } finally {
+    flushUrlFetchCountAtExit_();
   }
 }
 
@@ -136,7 +330,7 @@ function generateOgpImage(templateFile, title) {
     const options = {
       headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() }
     };
-    const response = UrlFetchApp.fetch(url, options);
+    const response = fetchMetered_(url, options);
     return response.getBlob().setName(CONFIG.OUTPUT_FILE_NAME);
   } finally {
     // Ensure the temporary file is deleted even if an error occurs
