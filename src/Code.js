@@ -18,6 +18,69 @@ const imageJsonResponse_ = (payload) =>
   ContentService.createTextOutput(JSON.stringify(payload))
     .setMimeType(ContentService.MimeType.JSON);
 
+// --- UrlFetch consumption metering ---
+// Counts UrlFetchApp calls per Pacific-Time day (the daily UrlFetch
+// quota resets at midnight Pacific Time) in script properties under
+// urlfetch_count_YYYY-MM-DD, keeping the most recent 14 days. Read
+// back via action=urlfetch_stats. Metering is best-effort: a failure
+// here must never break the main flow, and it uses no UrlFetch itself.
+export const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
+
+export const urlFetchPacificDate_ = (nowMs) => {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(nowMs));
+  const byType = {};
+  parts.forEach((part) => { byType[part.type] = part.value; });
+  return `${byType.year}-${byType.month}-${byType.day}`;
+};
+
+export const meterUrlFetch_ = (count) => {
+  try {
+    if (!count || count < 1) return;
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return;
+    const properties = PropertiesService.getScriptProperties();
+    const today = urlFetchPacificDate_(Date.now());
+    const key = URLFETCH_COUNT_PREFIX_ + today;
+    const current = parseInt(properties.getProperty(key) || '0', 10);
+    properties.setProperty(key, String((Number.isNaN(current) ? 0 : current) + count));
+    // Prune keys older than the most recent 14 days (today + 13).
+    if (properties.getProperties && properties.deleteProperty) {
+      const cutoffMs = Date.parse(`${today}T00:00:00Z`) - 13 * 24 * 60 * 60 * 1000;
+      Object.keys(properties.getProperties()).forEach((k) => {
+        const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+        if (match && Date.parse(`${match[1]}T00:00:00Z`) < cutoffMs) {
+          properties.deleteProperty(k);
+        }
+      });
+    }
+  } catch (err) { /* metering must never break the main flow */ }
+};
+
+export const urlFetchStats_ = () => {
+  const counts = {};
+  try {
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return counts;
+    const all = PropertiesService.getScriptProperties().getProperties() || {};
+    Object.keys(all).sort().forEach((k) => {
+      const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+      if (match) {
+        const n = parseInt(all[k], 10);
+        counts[match[1]] = Number.isNaN(n) ? 0 : n;
+      }
+    });
+  } catch (err) { /* return whatever was collected */ }
+  return counts;
+};
+
+export const fetchMetered_ = (...args) => {
+  meterUrlFetch_(1);
+  return UrlFetchApp.fetch(...args);
+};
+
 // Rendering is expensive (a Slides copy, an open and an export per
 // call). Keep that lifecycle behind the cache, keyed by the normalized
 // title that will actually appear in the image.
@@ -39,6 +102,9 @@ function readOrRenderPng_(title) {
  * @returns {GoogleAppsScript.Content.TextOutput} Base64 encoded PNG or error message
  */
 export function doGet(e) {
+  if (e && e.parameter && e.parameter.action === 'urlfetch_stats') {
+    return imageJsonResponse_({ ok: true, counts: urlFetchStats_() });
+  }
   const title = normalizeOgpTitle_((e && e.parameter && e.parameter.t) || "No Title");
 
   try {
@@ -136,7 +202,7 @@ function generateOgpImage(templateFile, title) {
     const options = {
       headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() }
     };
-    const response = UrlFetchApp.fetch(url, options);
+    const response = fetchMetered_(url, options);
     return response.getBlob().setName(CONFIG.OUTPUT_FILE_NAME);
   } finally {
     // Ensure the temporary file is deleted even if an error occurs
