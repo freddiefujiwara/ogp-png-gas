@@ -6,6 +6,7 @@ describe('Code.js', () => {
     makeCopy: vi.fn().mockReturnThis(),
     getId: vi.fn().mockReturnValue('mock-temp-id'),
     setTrashed: vi.fn(),
+    setSharing: vi.fn(),
   };
 
   const mockSlide = {
@@ -32,9 +33,13 @@ describe('Code.js', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockFile.setSharing.mockReset();
 
     vi.stubGlobal('DriveApp', {
       getFileById: vi.fn().mockReturnValue(mockFile),
+      getFilesByName: vi.fn().mockReturnValue({ hasNext: () => false, next: () => null }),
+      Access: { ANYONE_WITH_LINK: 'ANYONE_WITH_LINK' },
+      Permission: { VIEW: 'VIEW' },
     });
 
     vi.stubGlobal('SlidesApp', {
@@ -221,6 +226,69 @@ describe('Code.js', () => {
       expect(folder.createFile).not.toHaveBeenCalled();
       expect(ContentService.createTextOutput).toHaveBeenCalledWith(
         JSON.stringify({ png: 'mock-base64' })
+      );
+    });
+
+    it('format=url returns only the export URL without UrlFetch', () => {
+      Code.doGet({ parameter: { t: 'Test Title', format: 'url' } });
+
+      expect(mockFile.makeCopy).toHaveBeenCalledWith('temp_ogp_url');
+      expect(mockSlide.replaceAllText).toHaveBeenCalledWith('{{title}}', 'Test Title');
+      expect(mockFile.setSharing).toHaveBeenCalledWith('ANYONE_WITH_LINK', 'VIEW');
+      expect(UrlFetchApp.fetch).not.toHaveBeenCalled();
+      // The copy must survive until the caller fetches the URL.
+      expect(mockFile.setTrashed).not.toHaveBeenCalled();
+      expect(ContentService.createTextOutput).toHaveBeenCalledWith(
+        JSON.stringify({ url: 'https://docs.google.com/presentation/d/mock-temp-id/export/png' })
+      );
+    });
+
+    it('format=url trashes copies older than the retention window only', () => {
+      const oldFile = {
+        isTrashed: vi.fn().mockReturnValue(false),
+        getDateCreated: vi.fn().mockReturnValue(new Date(Date.now() - 25 * 60 * 60 * 1000)),
+        setTrashed: vi.fn(),
+      };
+      const recentFile = {
+        isTrashed: vi.fn().mockReturnValue(false),
+        getDateCreated: vi.fn().mockReturnValue(new Date()),
+        setTrashed: vi.fn(),
+      };
+      const files = [oldFile, recentFile];
+      DriveApp.getFilesByName.mockReturnValue({
+        hasNext: () => files.length > 0,
+        next: () => files.shift(),
+      });
+
+      Code.doGet({ parameter: { t: 'Test Title', format: 'url' } });
+
+      expect(DriveApp.getFilesByName).toHaveBeenCalledWith('temp_ogp_url');
+      expect(oldFile.setTrashed).toHaveBeenCalledWith(true);
+      expect(recentFile.setTrashed).not.toHaveBeenCalled();
+    });
+
+    it('format=url trashes the copy when sharing fails', () => {
+      mockFile.setSharing.mockImplementation(() => {
+        throw new Error('sharing failed');
+      });
+
+      Code.doGet({ parameter: { t: 'Test Title', format: 'url' } });
+
+      expect(mockFile.setTrashed).toHaveBeenCalledWith(true);
+      expect(ContentService.createTextOutput).toHaveBeenCalledWith(
+        expect.stringContaining('sharing failed')
+      );
+    });
+
+    it('format=url still renders when the cleanup sweep fails', () => {
+      DriveApp.getFilesByName.mockImplementation(() => {
+        throw new Error('drive hiccup');
+      });
+
+      Code.doGet({ parameter: { t: 'Test Title', format: 'url' } });
+
+      expect(ContentService.createTextOutput).toHaveBeenCalledWith(
+        JSON.stringify({ url: 'https://docs.google.com/presentation/d/mock-temp-id/export/png' })
       );
     });
 

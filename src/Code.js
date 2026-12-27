@@ -4,6 +4,13 @@
 const CONFIG = {
   TEMPLATE_ID: "19WVKprEJMvo0IRMY2oDEiv0yTnJRq17JpHuDSTAm-ww",
   TEMP_FILE_NAME: "temp_ogp",
+  // format=url copies get their own name so the delayed cleanup for
+  // that path never touches the base64 path's short-lived copies.
+  TEMP_URL_FILE_NAME: "temp_ogp_url",
+  // A format=url copy must stay alive until the caller has fetched
+  // the export URL, so it is kept for a day and trashed by a later
+  // format=url call (see cleanupOldUrlTemps_).
+  TEMP_URL_RETENTION_MS: 24 * 60 * 60 * 1000,
   OUTPUT_FILE_NAME: "ogp.png",
   PLACEHOLDER: "{{title}}",
   // Cache files live in this subfolder of the template's folder, so
@@ -228,6 +235,13 @@ function doGetInner_(e) {
   const title = normalizeOgpTitle_((e && e.parameter && e.parameter.t) || "No Title");
 
   try {
+    // Separate mouth for callers that fetch the PNG themselves
+    // (GitHub Actions): format=url returns only the export URL and
+    // spends no UrlFetch quota in this app. The default response
+    // ({ png: base64 }) is unchanged for existing callers.
+    if (e && e.parameter && e.parameter.format === 'url') {
+      return imageJsonResponse_({ url: renderPngUrl_(title) });
+    }
     return imageJsonResponse_({ png: readOrRenderPng_(title) });
   } catch (error) {
     console.error('Failed to generate OGP image:', error);
@@ -313,28 +327,75 @@ function writeCachedImage_(templateFile, title, blob) {
  * @param {string} title - The title to replace in the template
  * @returns {GoogleAppsScript.Base.Blob} The PNG blob
  */
-function generateOgpImage(templateFile, title) {
-  const tempFile = templateFile.makeCopy(CONFIG.TEMP_FILE_NAME);
-  const tempId = tempFile.getId();
-
+function createTitlePresentation_(templateFile, title, tempFileName) {
+  const tempFile = templateFile.makeCopy(tempFileName);
   try {
-    const presentation = SlidesApp.openById(tempId);
+    const presentation = SlidesApp.openById(tempFile.getId());
     const slide = presentation.getSlides()[0];
 
     // Replace placeholder with actual title
     slide.replaceAllText(CONFIG.PLACEHOLDER, title);
     presentation.saveAndClose();
+    return tempFile;
+  } catch (error) {
+    tempFile.setTrashed(true);
+    throw error;
+  }
+}
 
+const exportPngUrl_ = (tempId) =>
+  `https://docs.google.com/presentation/d/${tempId}/export/png`;
+
+function generateOgpImage(templateFile, title) {
+  const tempFile = createTitlePresentation_(templateFile, title, CONFIG.TEMP_FILE_NAME);
+
+  try {
     // Export the slide as PNG using the thumbnail export URL
-    const url = `https://docs.google.com/presentation/d/${tempId}/export/png`;
     const options = {
       headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() }
     };
-    const response = fetchMetered_(url, options);
+    const response = fetchMetered_(exportPngUrl_(tempFile.getId()), options);
     return response.getBlob().setName(CONFIG.OUTPUT_FILE_NAME);
   } finally {
     // Ensure the temporary file is deleted even if an error occurs
     tempFile.setTrashed(true);
+  }
+}
+
+// Best-effort sweep of format=url copies whose retention has passed.
+// A failure here must never break rendering a new image.
+function cleanupOldUrlTemps_() {
+  try {
+    const cutoff = Date.now() - CONFIG.TEMP_URL_RETENTION_MS;
+    const files = DriveApp.getFilesByName(CONFIG.TEMP_URL_FILE_NAME);
+    while (files.hasNext()) {
+      const file = files.next();
+      if (!file.isTrashed() && file.getDateCreated().getTime() < cutoff) {
+        file.setTrashed(true);
+      }
+    }
+  } catch (e) {
+    /* cleanup is best-effort */
+  }
+}
+
+// format=url path: hand the caller the Slides export URL instead of
+// fetching the PNG here, so this app spends no UrlFetch quota. The
+// copy is link-shared (view only) so the caller can fetch the export
+// URL without this app's OAuth token; it holds only the title slide
+// the caller asked to render. It cannot be trashed yet -- the caller
+// fetches after this response -- so cleanupOldUrlTemps_ removes it
+// once the retention window has passed.
+function renderPngUrl_(title) {
+  const templateFile = DriveApp.getFileById(CONFIG.TEMPLATE_ID);
+  cleanupOldUrlTemps_();
+  const tempFile = createTitlePresentation_(templateFile, title, CONFIG.TEMP_URL_FILE_NAME);
+  try {
+    tempFile.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    return exportPngUrl_(tempFile.getId());
+  } catch (error) {
+    tempFile.setTrashed(true);
+    throw error;
   }
 }
 
