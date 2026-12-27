@@ -3,7 +3,8 @@ info:
   title: OGP Generator API
   description: |-
     Google Apps Script Web App that generates OGP images from a Google Slides template.
-    The endpoint returns a JSON response containing a base64-encoded PNG.
+    The endpoint returns a JSON response containing a base64-encoded PNG,
+    or, with format=url, only the Slides export URL for the caller to fetch.
   version: 1.0.0
 servers:
   - url: https://script.google.com/macros/s/AKfycbzbMAKxkzHlwN8SY7ygJA34xYESMNNdkGNt8vv1XMcZSksgHsUwOxCCdP-wgg6fv7M
@@ -21,9 +22,19 @@ paths:
           schema:
             type: string
           example: Your Title Here
+        - name: format
+          in: query
+          description: >-
+            Set to "url" to return only the export URL ({url}) without
+            spending this app's UrlFetch quota. Omit for the default
+            base64 response ({png}), which is unchanged.
+          required: false
+          schema:
+            type: string
+            enum: [url]
       responses:
         "200":
-          description: Base64-encoded PNG response.
+          description: Base64-encoded PNG response, or export URL with format=url.
           content:
             application/json:
               schema:
@@ -31,14 +42,19 @@ paths:
                 properties:
                   png:
                     type: string
-                    description: Base64-encoded PNG image.
-                required:
-                  - png
+                    description: Base64-encoded PNG image (default response).
+                  url:
+                    type: string
+                    description: Slides export URL (format=url response).
               examples:
                 success:
                   summary: Successful response
                   value:
                     png: iVBORw0KGgoAAAANSUhEUgAA...
+                successUrl:
+                  summary: Successful format=url response
+                  value:
+                    url: https://docs.google.com/presentation/d/.../export/png
         "500":
           description: Error response when image generation fails.
           content:

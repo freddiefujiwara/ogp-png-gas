@@ -9,6 +9,20 @@ Send a GET request to the Web App URL with a `t` parameter for the title.
 **Example:**
 `https://script.google.com/macros/s/.../exec?t=Your+Title+Here`
 
+### URL-only response (`format=url`)
+
+Add `format=url` to get only the Slides export URL instead of the
+image data. This app then spends no UrlFetch quota; the caller
+fetches the PNG from the returned URL itself. The rendered copy is
+link-shared (view only) so the export URL works without this app's
+OAuth token, and it is trashed by a later `format=url` call after a
+day. The default response (no `format`) is unchanged.
+
+```bash
+JSON_RESPONSE=$(curl -L -s "https://script.google.com/macros/s/.../exec?t=Your+Text&format=url")
+curl -L -s "$(echo $JSON_RESPONSE | jq -r '.url')" > ogp.png
+```
+
 ### CLI Usage
 You can generate and save the PNG image directly from your terminal using `curl` and `jq`:
 
@@ -36,6 +50,13 @@ It returns the image as a base64 string.
 ```json
 {
   "png": "iVBORw0KGgoAAAANSUhEUgAA..."
+}
+```
+
+With `format=url` it returns only the export URL:
+```json
+{
+  "url": "https://docs.google.com/presentation/d/.../export/png"
 }
 ```
 
